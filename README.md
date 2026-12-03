@@ -1,183 +1,197 @@
 # Parking Space Detection
 
-Detect parking spaces in camera images and video, and classify each space as **empty** or **occupied**.
-Built for a Computer Vision course project.
+For every parking space in a camera photo, decide: **empty or occupied?** (car / no car)
 
-**Topics covered:** image processing, perspective transformation, object detection, CNNs, video analysis, IoT.
+Built for the Computer Vision course (597) at Concordia University of Edmonton by **Manjula Kumari** and **Munmun**.
 
-![Detection example](results/detection_1.png)
+The main model is a **small CNN that I designed and trained from scratch**. It is compared with
+**transfer learning** (ResNet18 pre-trained on ImageNet), both frozen and fine-tuned.
 
 ---
 
-## Goal
+## The idea
 
-Drivers waste time searching for free parking. A fixed camera watching a parking lot can count free and
-occupied spaces automatically and send the result to a sign, dashboard, or phone app.
-
-## Pipeline
+Drivers waste time looking for free parking. A fixed camera over the lot can check every space and send the
+number of free spaces to a sign or a website.
 
 ```
-Camera image / video
-   → Image processing (OpenCV: resize, perspective transformation)
-   → YOLOv8 model (CNN): find each space + classify empty / occupied
+Camera photo
+   → Cut out each parking space (a small "patch")
+   → Pre-process: resize to 64×64, scale pixels to 0–1
+   → CNN: 0 = empty, 1 = occupied
    → Count free and occupied spaces
-   → IoT message (MQTT, JSON) → dashboard / app
+   → IoT message (MQTT, JSON) → sign / website
 ```
 
----
-
-## Datasets
-
-| Dataset | Used for | Size | Labels |
-|---|---|---|---|
-| **PKLot** (Almeida et al., 2015), Roboflow Universe copy | Detection + classification | 9,778 images (train 6,834 / valid 1,956 / test 988), 416×416 | Boxes: `space-empty`, `space-occupied` |
-| **parking space 3** (Roboflow Universe) | Segmentation | 1,347 images (train 1,179 / valid 112 / test 56), incl. augmented copies | Polygons: `occupied`, `vacant` |
-
-PKLot reference: Almeida, P., Oliveira, L. S., Silva Jr, E., Britto Jr, A., Koerich, A.,
-*PKLot – A robust dataset for parking lot classification*, Expert Systems with Applications, 42(11):4937–4949, 2015. License: CC BY 4.0.
-
-*parking space 3*: Roboflow Universe, by parkinglotdetectionteamcentaurus (project `parking-space-3-rwpgl`, version 3). License: CC BY 4.0.
+The camera never moves, so the position of each space is marked **once**, when the camera is installed.
+The model only checks these marked spaces. It does not search the whole photo for cars, so cars outside
+the marked spaces (for example, far back rows or driving lanes) get no box.
 
 ---
 
-## Results
+## Dataset
 
-### 1. Detection (main method) — YOLOv8n
+**PKLot** (Almeida et al., 2015), Roboflow Universe copy, licence CC BY 4.0.
 
-Trained 5 epochs on a free Colab T4 GPU (~5.5 minutes). Tested on 988 unseen test images (57,436 spaces).
+- Roboflow copy I used: https://universe.roboflow.com/sagitova-aliya/pklot-qesrf
+- Original PKLot page: https://web.inf.ufpr.br/vri/databases/parking-lot-database/
+- Colour photos from fixed high cameras, two lots in Brazil, taken 2012–2013, 416 × 416 px.
+- **2 classes:** empty (0), occupied (1).
 
-| Metric | Validation | Test |
-|---|---|---|
-| Precision | 0.980 | **0.979** |
-| Recall | 0.972 | **0.976** |
-| mAP50 | 0.993 | **0.992** |
-| mAP50-95 | 0.816 | **0.818** |
+I took 740 photos and cut out every labelled parking space:
 
-| Class | Precision | Recall | mAP50 |
-|---|---|---|---|
-| space-empty | 0.990 | 0.962 | 0.992 |
-| space-occupied | 0.969 | 0.990 | 0.993 |
+| | Train | Validation | Test | Total |
+|---|---|---|---|---|
+| Photos used | 500 | 120 | 120 | 740 |
+| Parking spaces (patches) | 28,520 | 6,948 | 6,780 | **42,248** |
+| Empty (0) | 15,689 | 3,660 | 3,333 | 22,682 |
+| Occupied (1) | 12,831 | 3,288 | 3,447 | 19,566 |
 
-**Speed:** 11.8 ms per image end-to-end (84.5 FPS) on a T4 GPU. Model size: 3.0 M parameters, 6.2 MB.
+The classes are nearly balanced (46% occupied), so accuracy is a fair measure.
+Patches are small: median 18 × 32 px.
 
-Validation and test scores are almost the same, so the model is not overfitting.
+### Pre-processing
 
-![Training curves](results/results.png)
-![Confusion matrix](results/confusion_matrix.png)
+- **Resize** every patch to 64 × 64 (128 × 128 for ResNet18). A CNN needs every input to be the same size.
+- **Normalise** pixels from 0–255 to 0–1 (ResNet18: ImageNet mean and standard deviation).
+- **Augment** (training only): random brightness (sun, shadow, rain) and random horizontal flips.
 
-### 2. Classification — YOLOv8n-cls
+---
 
-Each labelled space is cut out and classified as empty or occupied (assumes space positions are known,
-e.g. marked once when the camera is installed). Trained on crops from 200 PKLot images (11,228 crops), 5 epochs.
+## Models
 
-| Metric | Value |
+### A. My own CNN (from scratch)
+
+| Layer | Output size |
 |---|---|
-| Test accuracy (3,828 spaces) | **0.978** |
-| Time per space | 0.6 ms |
-| Time per parking-lot image (~68 spaces) | 16.5 ms |
-| Model size | 1.4 M parameters |
+| Input patch | 3 × 64 × 64 |
+| Conv 3×3 (16) + BatchNorm + ReLU + MaxPool | 16 × 32 × 32 |
+| Conv 3×3 (32) + BatchNorm + ReLU + MaxPool | 32 × 16 × 16 |
+| Conv 3×3 (64) + BatchNorm + ReLU + MaxPool | 64 × 8 × 8 |
+| Flatten + Dropout 0.3 | 4,096 |
+| Linear + ReLU | 64 |
+| Linear (output) | 2 |
 
-### 3. Segmentation — YOLOv8n-seg
+286,146 parameters, all trained. Cross-entropy loss, Adam (lr 0.001), batch 128, 10 epochs.
 
-Draws the exact outline of each space. Trained 20 epochs (~11 minutes) on the *parking space 3* dataset.
-Tested on 56 images (1,274 spaces).
+### B. ResNet18 frozen (transfer learning)
 
-| | Box | Mask (outline) |
-|---|---|---|
-| Precision | 0.914 | **0.899** |
-| Recall | 0.827 | **0.808** |
-| mAP50 | 0.922 | **0.905** |
+ResNet18 pre-trained on ImageNet. The whole backbone is frozen; only a new last layer (2 outputs, 1,026 numbers)
+is trained. 5 epochs, lr 0.001.
 
-Mask mAP50 by class: occupied 0.948, vacant 0.863. Speed: ~38 ms per image (640 px). Model size: 3.4 M parameters.
+### C. ResNet18 fine-tuned (transfer learning)
 
-### Comparison of the three methods
-
-| | Classification | **Detection** | Segmentation |
-|---|---|---|---|
-| Output | Label per space | Box + label | Exact outline + label |
-| Main score | Accuracy 0.978 | **mAP50 0.992** | Mask mAP50 0.905 |
-| Speed (per image) | 16.5 ms (~68 spaces) | **11.8 ms** | ~38 ms |
-| Needs spaces marked by hand | Yes | No | No |
-| Handles slanted rows | Yes | Boxes overlap | Yes |
-
-**Conclusion:** detection is the best main method (highest score, fast, finds spaces automatically).
-Classification is just as accurate and smaller, but needs a manual map of spaces for every camera.
-Segmentation gives the most precise shapes but is slower and needs polygon labels.
-Note: segmentation was tested on a different, smaller dataset, so its score is not a fully fair comparison.
+Same as B, but the last block (`layer4`) is unfrozen too, so it can adapt to parking patches.
+8.4 M of 11.2 M parameters trained. 5 epochs, smaller lr 0.0001.
 
 ---
 
-## Video analysis
+## Results (6,780 test spaces the models never saw)
 
-- **PKLot time-lapse:** 150 test images turned into a video with live free/occupied counts (processed in 8 s).
-- **New parking lot (UK video, 4K):** detection runs every 15 frames to save time (227 frames in 17.6 s).
+| | A: My CNN | B: ResNet18 frozen | C: ResNet18 fine-tuned |
+|---|---|---|---|
+| Accuracy | 94.9% | 92.5% | **95.6%** |
+| Precision | 91.2% | 88.5% | 92.6% |
+| Recall | 99.5% | 97.9% | 99.2% |
+| F1 | 0.952 | 0.930 | **0.958** |
+| Parameters | **286,146** | 11,177,538 | 11,177,538 |
+| Parameters trained | 286,146 | 1,026 | 8,394,754 |
+| Training time (T4 GPU) | **61 s** | 175 s | 197 s |
+| Time per space | **0.03 ms** | 0.43 ms | 0.42 ms |
 
-Videos are kept locally (not uploaded to GitHub because of file size).
+**Mistakes:** most errors are empty spaces called occupied (My CNN: 331 empty → occupied, only 18 cars missed).
+For drivers this is the safer mistake.
 
-## Perspective transformation
+### What this shows
 
-Four corners of the parking area are chosen on a slanted camera view, and OpenCV
-(`getPerspectiveTransform`, `warpPerspective`) flattens the area into a top-down view.
+- **Fine-tuned transfer learning wins, but only by 0.7 points.**
+- **My CNN is 39× smaller and about 14× faster**, so it is the practical choice for a small device next to the camera.
+- **Frozen ResNet18 is last.** It can only change its last layer, and its ImageNet features come from sharp everyday
+  photos, not tiny blurry parking patches. With 28,520 training patches there is enough data for a small CNN
+  to learn the task by itself.
 
-![Perspective transformation](results/perspective_transformation.png)
+---
 
 ## IoT design
 
 ```
-Camera → Edge device (e.g. Raspberry Pi) running YOLOv8n → MQTT → Cloud broker → Dashboard / App / LED sign
+Camera → small computer (e.g. Raspberry Pi) running my CNN (~1 MB) → MQTT → sign / website
 ```
 
-Example message (topic `parking/LOT-A/status`):
+Example message:
 
 ```json
 {
-  "lot_id": "LOT-A",
-  "camera_id": "CAM-01",
-  "timestamp": "2026-11-15T19:47:50",
-  "free_spaces": 60,
-  "occupied_spaces": 40,
-  "occupancy_rate": 0.4
+  "free_spaces": 31,
+  "occupied_spaces": 69,
+  "occupancy_rate": 0.69
 }
 ```
 
-Only counts are sent (about 150 bytes), not video: low bandwidth and better privacy.
-The model is exported to **ONNX** (12.1 MB) for deployment on small devices.
+Only numbers are sent, not video: low bandwidth and better privacy.
+
+---
+
+## Earlier work (before instructor feedback)
+
+Before the feedback, I used **YOLOv8** (a ready-made detector) on the same PKLot data. The notebook is
+`notebooks/parking_space_detection_yolo.ipynb` and the pictures are in `results/`.
+
+| Method | Result |
+|---|---|
+| YOLOv8n detection | mAP50 0.992 on 988 test photos, 11.8 ms per photo |
+| YOLOv8n-cls classification | accuracy 0.978 |
+| YOLOv8n-seg segmentation (dataset *parking space 3*, CC BY 4.0) | mask mAP50 0.905 |
+| Perspective transformation (OpenCV) | slanted view turned into a top-down view |
+
+Because the camera is fixed and the space positions are known, a simple binary classifier (car / no car) is enough,
+so the final project uses my own CNN instead of YOLO.
 
 ---
 
 ## Limitations
 
-- **Domain shift:** on a new parking lot (UK video, low camera angle, black & white), the model found almost
-  no spaces. Perspective transformation helped only slightly (0–1 → 2 spaces found).
-- PKLot images are from 2012–2013, two lots in Brazil, daytime only, no snow.
-- Upright boxes overlap on slanted spaces in angled camera views.
-- Speed was measured on a GPU; an edge device will be slower (checking every few seconds is enough for parking).
+- PKLot photos are from 2012–2013, two lots in Brazil, daytime only, no snow.
+- Space positions must be marked once per camera.
+- Straight boxes overlap a little on slanted spaces.
+- Tested on PKLot only, not yet on a brand-new parking lot.
 
-## Future work
+## Next steps
 
-- Fine-tune on images from the target parking lot (e.g. a local Alberta lot, including winter / snow).
-- Rotated boxes (YOLOv8-OBB) for slanted spaces.
-- Test on CNRPark-EXT and on real edge hardware (Raspberry Pi / Jetson Nano).
-- Live dashboard receiving the MQTT messages.
+- Test on newer datasets: [MetaPKLot](https://huggingface.co/datasets/DSBD-Research/MetaPKLot-Dataset) and [CNRPark-EXT](http://cnrpark.it/).
+- Add local photos, including Alberta winter.
+- Use rotated boxes that follow slanted spaces.
+- Run the CNN on a real Raspberry Pi.
 
 ---
 
-## How to run
+## How to run (Google Colab)
 
-1. Open `notebooks/parking_space_detection_yolo.ipynb` in Google Colab.
-2. **Runtime → Change runtime type → T4 GPU**.
-3. Add your Roboflow API key in Colab **Secrets** (🔑) with the name `ROBOFLOW_API_KEY` and turn on notebook access.
-4. Run the cells from top to bottom.
+1. **Runtime → Change runtime type → T4 GPU.**
+2. Add your Roboflow API key in Colab **Secrets** (🔑) with the name `ROBOFLOW_API_KEY` and turn on notebook access.
+   Never paste the key into the notebook.
+3. **Train and compare:** open `notebooks/parking_cnn_vs_transfer.ipynb` and run all cells (about 10 minutes).
+4. **Live demo:** open `notebooks/live_demo_cnn.ipynb`, upload `parking_cnn.pt` in Cell 2, then click Cell 4
+   to check a random test photo (green = empty, red = occupied).
 
-## Folder structure
+## Files
 
 ```
-notebooks/   Colab notebook (all steps)
-results/     charts, confusion matrix, detection / segmentation / perspective examples
-models/      trained models (best.pt, best.onnx, seg_best.pt) — kept locally, not uploaded
-data/        dataset — downloaded in Colab, not uploaded
+notebooks/parking_cnn_vs_transfer.ipynb       my CNN vs ResNet18 frozen vs fine-tuned (main work)
+notebooks/live_demo_cnn.ipynb                 live demo with my trained CNN
+notebooks/parking_space_detection_yolo.ipynb  earlier YOLO work
+parking_cnn.pt                                my trained CNN (1.2 MB)
+Parking_Space_Detection_CNN.pptx              final presentation
+results/                                      pictures from the earlier YOLO work
 ```
+
+## Sources
+
+- Almeida, P. et al. (2015). *PKLot – A robust dataset for parking lot classification.* Expert Systems with Applications, 42(11).
+- He, K. et al. (2016). *Deep Residual Learning for Image Recognition* (ResNet). https://arxiv.org/abs/1512.03385
+- PyTorch / torchvision ResNet18: https://pytorch.org/vision/stable/models/resnet.html
+- Ultralytics YOLOv8: https://docs.ultralytics.com
 
 ## Tools
 
-Python, Ultralytics YOLOv8, PyTorch, OpenCV, Roboflow, Google Colab (T4 GPU), Matplotlib.
+Python, PyTorch, torchvision, OpenCV, Roboflow, Google Colab (T4 GPU), Matplotlib, Ultralytics YOLOv8 (earlier work).
